@@ -101,7 +101,8 @@ module fv_cve2_cs_registers_assert import cve2_pkg::*; (
                                  csr_wdata_i[CSR_MSTATUS_TW_BIT] && csr_wdata_i[CSR_MSTATUS_MPRV_BIT] &&
                                  csr_wdata_i[CSR_MSTATUS_MPP_BIT_HIGH:CSR_MSTATUS_MPP_BIT_LOW] == 2'b00);
     C_csr_dcsr_try_u:     cover (rst_ni && acc && wr_op && is_dcsr && debug_mode_i &&
-                                 !illegal_csr_insn_o && csr_wdata_i[1:0] == 2'b00);
+                                 !illegal_csr_insn_o && csr_op_i == CSR_OP_WRITE &&
+                                 csr_wdata_i[1:0] == 2'b00);
     C_csr_mret:           cover (rst_ni && csr_restore_mret_i && !nmi_mode_i);
     C_csr_mret_nmi:       cover (rst_ni && csr_restore_mret_i &&  nmi_mode_i);
     C_csr_dret:           cover (rst_ni && csr_restore_dret_i);

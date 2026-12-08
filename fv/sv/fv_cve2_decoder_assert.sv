@@ -69,6 +69,13 @@ module fv_cve2_decoder_assert import cve2_pkg::*; #(
   // RV32I baseline
   wire add    = op && f7 == 7'b0000000 && f3 == 3'b000;
 
+  // Configuration guard, outside the generate below: if this checker is ever bound to a decoder
+  // built with bit-manipulation enabled, the run fails here instead of silently dropping every
+  // check in g_rv32b_none.
+  always_comb begin
+    P_dec_rv32b_none: assert (RV32B == RV32BNone);
+  end
+
   if (RV32B == RV32BNone) begin : g_rv32b_none
     always_comb begin
       // Named representatives (one label per instruction called out in the CV32E20 spec ruling).

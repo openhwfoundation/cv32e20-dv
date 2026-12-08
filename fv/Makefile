@@ -45,6 +45,8 @@ CORE_SRCS := $(PRIM_DIR)/prim_ram_1p_pkg.sv \
                cve2_load_store_unit.sv cve2_multdiv_fast.sv cve2_multdiv_slow.sv \
                cve2_prefetch_buffer.sv cve2_register_file_ff.sv cve2_wb.sv cve2_core.sv \
                cve2_top.sv)
+# Headers `included by the sources (prim_assert.sv, *.svh); only used for sv2v rebuild checks.
+CORE_HDRS  = $(wildcard $(PRIM_DIR)/prim_assert*.sv $(addsuffix /*.svh,$(INC_DIRS)))
 
 ###############################################################################
 # Formal sources and jobs
@@ -95,7 +97,11 @@ READ_DEPS_sv2v  = $(BUILD)/$(1).v
 .PHONY: all core info clean FORCE $(foreach h,$(HARNESSES),$(h)_bmc $(h)_prove $(h)_cover)
 .DEFAULT_GOAL := all
 
-all: $(JOBS)
+# Every job runs (sub-make -k) even if one fails; then the summary, and a non-zero exit unless
+# every job has a fresh PASS status. A single job target (make fv_decoder_bmc) exits with sby's
+# own exit code.
+all:
+	@$(MAKE) --no-print-directory -k $(JOBS); true
 	@echo "==== fv summary (FRONTEND=$(FRONTEND) SOLVER=$(SOLVER), core: $(CORE_DIR)) ===="
 	@for j in $(JOBS); do \
 	  printf '  %-24s %-8s %5s s\n' $$j "$$(awk '{print $$1}' $(BUILD)/$$j/status 2>/dev/null || echo MISSING)" \
@@ -104,6 +110,11 @@ all: $(JOBS)
 	@for j in $(JOBS); do grep -q '^PASS' $(BUILD)/$$j/status 2>/dev/null || exit 1; done
 
 core: $(RTL_DIR)/cve2_top.sv
+
+# The other core sources exist only once `core` has cloned the checkout (rtl/cve2_top.sv is the
+# clone's own target). Ordering them after `core` keeps `make -j` on a fresh checkout from
+# looking for rules to make them.
+$(filter-out $(RTL_DIR)/cve2_top.sv,$(CORE_SRCS)): | core
 
 $(RTL_DIR)/cve2_top.sv:
 ifneq ($(CV_CORE_PATH),)
@@ -131,23 +142,37 @@ $(BUILD)/read_%.ys: FORCE | $(BUILD)
 $(BUILD)/%.sby: $(FV_DIR)/%.sby FORCE | $(BUILD)
 	@sed -E 's/^smtbmc +[a-z0-9]+/smtbmc $(SOLVER)/' $< > $@.tmp; $(UPDATE)
 
+# sv2v configuration stamp: rewritten (and so newer than every build/*.v) whenever the defines,
+# the core checkout or the sv2v binary change, even if the new checkout's files are older.
+SV2V_CFG := $(BUILD)/.sv2v_cfg.stamp
+$(SV2V_CFG): FORCE | $(BUILD)
+	@printf '%s\n' 'DEFS=$(DEFS)' 'CV_CORE_PATH=$(CV_CORE_PATH)' 'CORE_DIR=$(CORE_DIR)' \
+	  'RTL_DIR=$(RTL_DIR)' 'PRIM_DIR=$(PRIM_DIR)' 'INC_DIRS=$(INC_DIRS)' \
+	  "SV2V=$(SV2V) $$($(SV2V) --version 2>/dev/null)" > $@.tmp; $(UPDATE)
+
 # sv2v cannot parse bind: apply fv_binds.sv to build-dir copies of the bind targets first.
-$(BUILD)/%.v: $(BUILD)/read_%.ys $(CORE_SRCS) $(FV_SRCS) $(BINDS_SRC) $(FV_SV)/%_harness.sv
+$(BUILD)/%.v: $(SV2V_CFG) $(CORE_SRCS) $(CORE_HDRS) $(FV_SRCS) $(BINDS_SRC) $(FV_SV)/%_harness.sv \
+              $(FV_DIR)/scripts/sv2v_expand_binds.py
 	@echo "---- sv2v $*_harness ----"
 	@srcs="$$($(PYTHON) $(FV_DIR)/scripts/sv2v_expand_binds.py $(BINDS_SRC) $(BUILD)/$*_rtl $(CORE_SRCS))" && \
 	$(SV2V) $(DEFS) -E Assert $(addprefix -I,$(INC_DIRS)) --top $*_harness \
-	  $$srcs $(FV_SRCS) $(FV_SV)/$*_harness.sv -w $@
+	  $$srcs $(FV_SRCS) $(FV_SV)/$*_harness.sv -w $(BUILD)/$*.tmp.v && mv $(BUILD)/$*.tmp.v $@
 
 # <harness>_<task>: run one sby task; status in build/<job>/status, log in build/<job>.log.
+# The old status is removed first, so a run that never starts cannot leave a stale PASS. The
+# recipe fails with sby's exit code, or with 1 if sby exits 0 without writing PASS.
 define job_rule
 $(1)_$(2): core $(BUILD)/$(1).sby $(BUILD)/read_$(1).ys $(call READ_DEPS_$(FRONTEND),$(1))
 	@echo "---- $(1)_$(2) ($(FRONTEND), $(SOLVER)) ----"
-	@start=$$$$(date +%s); \
-	cd $(FV_DIR) && $(SBY) $(SBY_FLAGS) -f -d $(BUILD)/$(1)_$(2) $(BUILD)/$(1).sby $(2) > $(BUILD)/$(1)_$(2).log 2>&1; \
+	@rm -f $(BUILD)/$(1)_$(2)/status $(BUILD)/$(1)_$(2).time; start=$$$$(date +%s); \
+	(cd $(FV_DIR) && $(SBY) $(SBY_FLAGS) -f -d $(BUILD)/$(1)_$(2) $(BUILD)/$(1).sby $(2)) > $(BUILD)/$(1)_$(2).log 2>&1; \
+	rc=$$$$?; \
+	if [ $$$$rc -eq 0 ] && ! grep -q '^PASS' $(BUILD)/$(1)_$(2)/status 2>/dev/null; then rc=1; fi; \
 	echo $$$$(( $$$$(date +%s) - start )) > $(BUILD)/$(1)_$(2).time; \
-	grep -E 'Assert failed|Unreached cover|summary: (engine|successful)|DONE' $(BUILD)/$(1)_$(2).log \
+	grep -E 'Assert failed|Unreached cover|summary: (engine|successful)|DONE|ERROR' $(BUILD)/$(1)_$(2).log \
 	  | sed 's/^SBY .*\] //' | tail -n 8; \
-	echo "     wall time: $$$$(cat $(BUILD)/$(1)_$(2).time) s"
+	echo "     wall time: $$$$(cat $(BUILD)/$(1)_$(2).time) s, exit $$$$rc"; \
+	exit $$$$rc
 endef
 $(foreach h,$(HARNESSES),$(foreach t,bmc prove cover,$(eval $(call job_rule,$(h),$(t)))))
 

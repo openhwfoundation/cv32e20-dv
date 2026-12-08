@@ -14,7 +14,9 @@ modules that `bind` to the unmodified RTL. They encode the CV32E20 spec rulings:
 - **No `menvcfg`/`menvcfgh` or `mcounteren`** (they do not exist without U-mode). Every access traps.
 - **`misa` reads `0x4000_1104`** (RV32 I, M, C; no B, no U).
 - **No bit-manipulation (`RV32B = RV32BNone`).** Every Zba, Zbb and Zbs encoding decodes as illegal,
-  for every register and shift-amount field. RV32I `add` still decodes as legal.
+  for every register and shift-amount field. RV32I `add` still decodes as legal. The checker
+  also asserts `RV32B == RV32BNone` (`P_dec_rv32b_none`), so binding it to a decoder built with
+  bit-manipulation fails instead of silently skipping these checks.
 
 ## Layout
 
@@ -62,7 +64,8 @@ make -C fv clean
 ```
 
 Each job writes `fv/build/<job>.log` and the sby directory `fv/build/<job>/`. A counterexample
-trace is in `fv/build/<job>/engine_0/trace.vcd`. `make` exits non-zero unless every job passes.
+trace is in `fv/build/<job>/engine_0/trace.vcd`. `make` runs every job, prints the summary and
+exits non-zero unless every job passes; a single job target exits non-zero when that job fails.
 
 ## What is proven
 

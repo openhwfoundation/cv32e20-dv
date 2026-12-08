@@ -10,6 +10,7 @@ on:
     paths:
       - 'fv/**'
       - '.github/workflows/fv.yml'
+      - 'sim/ExternalRepos.mk'
   workflow_dispatch:
 
 permissions:
