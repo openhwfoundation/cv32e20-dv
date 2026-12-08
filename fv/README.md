@@ -1,3 +1,7 @@
+<!--
+Copyright (c) 2026 S. B. Mahafuj Bondhon
+SPDX-License-Identifier: Apache-2.0 WITH SHL-2.1
+-->
 # CV32E20 formal checks (`fv/`)
 
 SymbiYosys checks of the CV32E20 configuration of `cve2`, written as SystemVerilog checker
