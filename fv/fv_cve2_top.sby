@@ -1,0 +1,26 @@
+# fv_cve2_top_harness: the full cve2_top (CV32E20 parameters), free buses, interrupts, NMI and
+# debug request. The same bound checkers as the unit harnesses, checked inside the real core.
+# bmc: BMC to depth 20. cover: every C_* cover reached by the real core (program-driven).
+[tasks]
+bmc
+cover
+
+[options]
+bmc:   mode bmc
+bmc:   depth 20
+cover: mode cover
+cover: depth 20
+
+[engines]
+smtbmc yices
+
+[script]
+# read.ys is written by the Makefile and holds the frontend (read_slang or sv2v + read_verilog).
+script read.ys
+hierarchy -top fv_cve2_top_harness
+proc -norom
+prep -top fv_cve2_top_harness
+memory_map
+
+[files]
+read.ys build/read_fv_cve2_top.ys

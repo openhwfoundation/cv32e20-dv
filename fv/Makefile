@@ -1,0 +1,157 @@
+# Copyright (c) 2026 S. B. Mahafuj Bondhon
+# SPDX-License-Identifier: Apache-2.0 WITH SHL-2.1
+#
+# Formal verification of CV32E20 (cve2) with SymbiYosys + smtbmc. See README.md.
+#
+#   make                          # every job in JOBS, then a PASS/FAIL summary
+#   make fv_cve2_top_bmc          # one job: <harness>_<task>
+#   make FRONTEND=sv2v            # sv2v + read_verilog instead of read_slang
+#   make SOLVER=z3                # smtbmc solver (default yices)
+#   make CV_CORE_PATH=<cve2 dir>  # use an existing cve2 checkout as is
+#   make YOWASP=1                 # YoWASP yosys/smtbmc (implies SOLVER=z3 unless given)
+#   make info | clean
+
+FV_DIR     := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
+CV32E20_DV ?= $(abspath $(FV_DIR)/..)
+
+###############################################################################
+# Core RTL. Same repo/branch/hash variables and the same clone-or-use-CV_CORE_PATH choice as
+# the simulation flow (sim/ExternalRepos.mk, mk/Common.mk). mk/Common.mk itself is not
+# included: it requires the RISC-V SW toolchain variables (CV_SW_*).
+include $(CV32E20_DV)/sim/ExternalRepos.mk
+
+CV_CORE_LC  := cv32e20
+CV_CORE_PKG := $(CV32E20_DV)/core-v-cores/$(CV_CORE_LC)
+CORE_DIR    := $(if $(CV_CORE_PATH),$(abspath $(CV_CORE_PATH)),$(CV_CORE_PKG))
+
+ifeq ($(CV_CORE_BRANCH),master)
+  CLONE_CV_CORE_CMD = git clone $(CV_CORE_REPO) $(CV_CORE_PKG)
+else
+  CLONE_CV_CORE_CMD = git clone -b $(CV_CORE_BRANCH) --single-branch $(CV_CORE_REPO) $(CV_CORE_PKG)
+endif
+ifneq ($(CV_CORE_HASH),head)
+  CLONE_CV_CORE_CMD += && git -C $(CV_CORE_PKG) checkout -q $(CV_CORE_HASH)
+endif
+
+RTL_DIR   := $(CORE_DIR)/rtl
+PRIM_DIR  := $(CORE_DIR)/vendor/lowrisc_ip/ip/prim/rtl
+INC_DIRS  := $(RTL_DIR) $(PRIM_DIR) $(CORE_DIR)/vendor/lowrisc_ip/dv/sv/dv_utils
+# rtl/cve2_clock_gate.sv is replaced by sv/fv_cve2_clock_gate.sv (see that file).
+CORE_SRCS := $(PRIM_DIR)/prim_ram_1p_pkg.sv \
+             $(addprefix $(RTL_DIR)/, \
+               cve2_pkg.sv cve2_alu.sv cve2_compressed_decoder.sv cve2_controller.sv \
+               cve2_csr.sv cve2_counter.sv cve2_cs_registers.sv cve2_decoder.sv \
+               cve2_ex_block.sv cve2_fetch_fifo.sv cve2_id_stage.sv cve2_if_stage.sv \
+               cve2_load_store_unit.sv cve2_multdiv_fast.sv cve2_multdiv_slow.sv \
+               cve2_prefetch_buffer.sv cve2_register_file_ff.sv cve2_wb.sv cve2_core.sv \
+               cve2_top.sv)
+
+###############################################################################
+# Formal sources and jobs
+FV_SV     := $(FV_DIR)/sv
+FV_SRCS   := $(FV_SV)/fv_cve2_decoder_assert.sv $(FV_SV)/fv_cve2_cs_registers_assert.sv \
+             $(FV_SV)/fv_cve2_clock_gate.sv
+BINDS_SRC := $(FV_SV)/fv_binds.sv
+HARNESSES := fv_decoder fv_cs_registers fv_cve2_top
+JOBS      ?= fv_decoder_bmc fv_decoder_prove fv_decoder_cover \
+             fv_cs_registers_bmc fv_cs_registers_prove fv_cs_registers_cover \
+             fv_cve2_top_bmc fv_cve2_top_cover
+
+# Extra preprocessor defines (DEFINES="FOO BAR" -> -DFOO -DBAR). SYNTHESIS selects
+# prim_assert's dummy macros, so the RTL's own embedded assertions are not part of this check
+# (read_slang predefines SYNTHESIS anyway; sv2v needs it given explicitly).
+DEFINES ?=
+DEFS    := -DSYNTHESIS $(addprefix -D,$(DEFINES))
+
+###############################################################################
+# Tools
+FRONTEND  ?= slang
+SBY       ?= sby
+SV2V      ?= sv2v
+PYTHON    ?= python3
+# read_slang -j 1: single-threaded elaboration. Needed by YoWASP (no threads), harmless natively.
+SLANG_J   ?= -j 1
+SBY_FLAGS ?=
+ifeq ($(YOWASP),1)
+  SBY_FLAGS += --yosys yowasp-yosys --smtbmc yowasp-yosys-smtbmc
+  SOLVER    ?= z3
+endif
+SOLVER    ?= yices
+
+ifeq ($(filter $(FRONTEND),slang sv2v),)
+  $(error FRONTEND must be slang or sv2v, not '$(FRONTEND)')
+endif
+
+BUILD := $(FV_DIR)/build
+
+# ---- Frontends: the read script each sby job starts from ------------------------------------
+READ_slang = read_slang $(SLANG_J) $(DEFS) $(addprefix -I,$(INC_DIRS)) --top $(1)_harness \
+             $(CORE_SRCS) $(FV_SRCS) $(BINDS_SRC) $(FV_SV)/$(1)_harness.sv
+READ_sv2v  = read_verilog -formal $(BUILD)/$(1).v
+READ_DEPS_slang =
+READ_DEPS_sv2v  = $(BUILD)/$(1).v
+
+###############################################################################
+.PHONY: all core info clean FORCE $(foreach h,$(HARNESSES),$(h)_bmc $(h)_prove $(h)_cover)
+.DEFAULT_GOAL := all
+
+all: $(JOBS)
+	@echo "==== fv summary (FRONTEND=$(FRONTEND) SOLVER=$(SOLVER), core: $(CORE_DIR)) ===="
+	@for j in $(JOBS); do \
+	  printf '  %-24s %-8s %5s s\n' $$j "$$(awk '{print $$1}' $(BUILD)/$$j/status 2>/dev/null || echo MISSING)" \
+	    "$$(cat $(BUILD)/$$j.time 2>/dev/null || echo ?)"; \
+	done
+	@for j in $(JOBS); do grep -q '^PASS' $(BUILD)/$$j/status 2>/dev/null || exit 1; done
+
+core: $(RTL_DIR)/cve2_top.sv
+
+$(RTL_DIR)/cve2_top.sv:
+ifneq ($(CV_CORE_PATH),)
+	$(error CV_CORE_PATH=$(CV_CORE_PATH) does not contain rtl/cve2_top.sv)
+endif
+	$(CLONE_CV_CORE_CMD)
+
+info: core
+	@echo "core dir : $(CORE_DIR)"
+	@echo "core HEAD: $$(git -C $(CORE_DIR) log -1 --format='%h %s' 2>/dev/null || echo 'not a git checkout')"
+	@echo "pinned   : $(CV_CORE_REPO) $(CV_CORE_BRANCH) $(CV_CORE_HASH)"
+
+$(BUILD):
+	mkdir -p $@
+
+# Generated files are rewritten only when their content changes, so a change of FRONTEND,
+# SOLVER, DEFINES or CV_CORE_PATH reruns the jobs that depend on them.
+UPDATE = cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
+
+$(BUILD)/read_%.ys: FORCE | $(BUILD)
+	@echo '$(call READ_$(FRONTEND),$*)' > $@.tmp; $(UPDATE)
+
+# The job's .sby: the committed one with the engine line set to SOLVER. sby resolves its
+# [files] paths (build/read_*.ys) from the current directory, so jobs run from FV_DIR.
+$(BUILD)/%.sby: $(FV_DIR)/%.sby FORCE | $(BUILD)
+	@sed -E 's/^smtbmc +[a-z0-9]+/smtbmc $(SOLVER)/' $< > $@.tmp; $(UPDATE)
+
+# sv2v cannot parse bind: apply fv_binds.sv to build-dir copies of the bind targets first.
+$(BUILD)/%.v: $(BUILD)/read_%.ys $(CORE_SRCS) $(FV_SRCS) $(BINDS_SRC) $(FV_SV)/%_harness.sv
+	@echo "---- sv2v $*_harness ----"
+	@srcs="$$($(PYTHON) $(FV_DIR)/scripts/sv2v_expand_binds.py $(BINDS_SRC) $(BUILD)/$*_rtl $(CORE_SRCS))" && \
+	$(SV2V) $(DEFS) -E Assert $(addprefix -I,$(INC_DIRS)) --top $*_harness \
+	  $$srcs $(FV_SRCS) $(FV_SV)/$*_harness.sv -w $@
+
+# <harness>_<task>: run one sby task; status in build/<job>/status, log in build/<job>.log.
+define job_rule
+$(1)_$(2): core $(BUILD)/$(1).sby $(BUILD)/read_$(1).ys $(call READ_DEPS_$(FRONTEND),$(1))
+	@echo "---- $(1)_$(2) ($(FRONTEND), $(SOLVER)) ----"
+	@start=$$$$(date +%s); \
+	cd $(FV_DIR) && $(SBY) $(SBY_FLAGS) -f -d $(BUILD)/$(1)_$(2) $(BUILD)/$(1).sby $(2) > $(BUILD)/$(1)_$(2).log 2>&1; \
+	echo $$$$(( $$$$(date +%s) - start )) > $(BUILD)/$(1)_$(2).time; \
+	grep -E 'Assert failed|Unreached cover|summary: (engine|successful)|DONE' $(BUILD)/$(1)_$(2).log \
+	  | sed 's/^SBY .*\] //' | tail -n 8; \
+	echo "     wall time: $$$$(cat $(BUILD)/$(1)_$(2).time) s"
+endef
+$(foreach h,$(HARNESSES),$(foreach t,bmc prove cover,$(eval $(call job_rule,$(h),$(t)))))
+
+FORCE:
+
+clean:
+	rm -rf $(BUILD)
