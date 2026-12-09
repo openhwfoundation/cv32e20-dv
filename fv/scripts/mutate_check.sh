@@ -21,7 +21,7 @@ set -uo pipefail
 FV="$(cd "$(dirname "$0")/.." && pwd)"
 REPO="$(cd "$FV/.." && pwd)"
 if [ -z "${CV_CORE_PATH:-}" ]; then
-  make -s -C "$FV" core >/dev/null || { echo "could not fetch the core"; exit 2; }
+  make -s -C "$FV" core >/dev/null || { echo "core checkout missing or not at the pin (see above)"; exit 2; }
   CORE="$REPO/core-v-cores/cv32e20"
 else
   CORE="$(cd "$CV_CORE_PATH" && pwd)"

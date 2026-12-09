@@ -7,7 +7,7 @@
 #   make fv_cve2_top_bmc          # one job: <harness>_<task>
 #   make FRONTEND=sv2v            # sv2v + read_verilog instead of read_slang
 #   make SOLVER=z3                # smtbmc solver (default yices)
-#   make CV_CORE_PATH=<cve2 dir>  # use an existing cve2 checkout as is
+#   make CV_CORE_PATH=<abs dir>   # use an existing cve2 checkout as is (absolute path)
 #   make YOWASP=1                 # YoWASP yosys/smtbmc (implies SOLVER=z3 unless given)
 #   make info | clean
 
@@ -22,15 +22,26 @@ include $(CV32E20_DV)/sim/ExternalRepos.mk
 
 CV_CORE_LC  := cv32e20
 CV_CORE_PKG := $(CV32E20_DV)/core-v-cores/$(CV_CORE_LC)
+# CV_CORE_PATH must be absolute: `make -C fv` would resolve a relative one against fv/, not
+# against the directory make was started from.
+ifneq ($(CV_CORE_PATH),)
+  ifneq ($(patsubst /%,,$(CV_CORE_PATH)),)
+    $(error CV_CORE_PATH must be an absolute path, not '$(CV_CORE_PATH)')
+  endif
+endif
 CORE_DIR    := $(if $(CV_CORE_PATH),$(abspath $(CV_CORE_PATH)),$(CV_CORE_PKG))
 
+# The clone is made in the (git-ignored) build directory and moved into place only after the
+# pinned commit is checked out, so an interrupted or failed clone never leaves a half-made
+# core-v-cores/cv32e20 behind.
+CORE_CLONE := $(FV_DIR)/build/core-clone.tmp
 ifeq ($(CV_CORE_BRANCH),master)
-  CLONE_CV_CORE_CMD = git clone $(CV_CORE_REPO) $(CV_CORE_PKG)
+  CLONE_CV_CORE_CMD = git clone $(CV_CORE_REPO) $(CORE_CLONE)
 else
-  CLONE_CV_CORE_CMD = git clone -b $(CV_CORE_BRANCH) --single-branch $(CV_CORE_REPO) $(CV_CORE_PKG)
+  CLONE_CV_CORE_CMD = git clone -b $(CV_CORE_BRANCH) --single-branch $(CV_CORE_REPO) $(CORE_CLONE)
 endif
 ifneq ($(CV_CORE_HASH),head)
-  CLONE_CV_CORE_CMD += && git -C $(CV_CORE_PKG) checkout -q $(CV_CORE_HASH)
+  CLONE_CV_CORE_CMD += && git -C $(CORE_CLONE) checkout -q $(CV_CORE_HASH)
 endif
 
 RTL_DIR   := $(CORE_DIR)/rtl
@@ -55,9 +66,19 @@ FV_SRCS   := $(FV_SV)/fv_cve2_decoder_assert.sv $(FV_SV)/fv_cve2_cs_registers_as
              $(FV_SV)/fv_cve2_clock_gate.sv
 BINDS_SRC := $(FV_SV)/fv_binds.sv
 HARNESSES := fv_decoder fv_cs_registers fv_cve2_top
-JOBS      ?= fv_decoder_bmc fv_decoder_prove fv_decoder_cover \
-             fv_cs_registers_bmc fv_cs_registers_prove fv_cs_registers_cover \
-             fv_cve2_top_bmc fv_cve2_top_cover
+# The [tasks] of each fv_<harness>.sby; a job is <harness>_<task>.
+TASKS_fv_decoder      := bmc prove cover
+TASKS_fv_cs_registers := bmc prove cover
+TASKS_fv_cve2_top     := bmc cover
+ALL_JOBS  := $(foreach h,$(HARNESSES),$(addprefix $(h)_,$(TASKS_$(h))))
+JOBS      ?= $(ALL_JOBS)
+
+ifeq ($(strip $(JOBS)),)
+  $(error JOBS is empty; give one or more of: $(ALL_JOBS))
+endif
+ifneq ($(filter-out $(ALL_JOBS),$(JOBS)),)
+  $(error unknown job(s) in JOBS: $(filter-out $(ALL_JOBS),$(JOBS)); known: $(ALL_JOBS))
+endif
 
 # Extra preprocessor defines (DEFINES="FOO BAR" -> -DFOO -DBAR). SYNTHESIS selects
 # prim_assert's dummy macros, so the RTL's own embedded assertions are not part of this check
@@ -94,13 +115,15 @@ READ_DEPS_slang =
 READ_DEPS_sv2v  = $(BUILD)/$(1).v
 
 ###############################################################################
-.PHONY: all core info clean FORCE $(foreach h,$(HARNESSES),$(h)_bmc $(h)_prove $(h)_cover)
+.PHONY: all core info clean FORCE $(ALL_JOBS)
 .DEFAULT_GOAL := all
 
 # Every job runs (sub-make -k) even if one fails; then the summary, and a non-zero exit unless
-# every job has a fresh PASS status. A single job target (make fv_decoder_bmc) exits with sby's
-# own exit code.
+# every job has a fresh PASS status. Old statuses are removed first, so a job whose prerequisite
+# fails (core checkout, sv2v) shows MISSING instead of an earlier PASS. A single job target
+# (make fv_decoder_bmc) exits with sby's own exit code.
 all:
+	@rm -f $(foreach j,$(JOBS),$(BUILD)/$(j)/status $(BUILD)/$(j).time)
 	@$(MAKE) --no-print-directory -k $(JOBS); true
 	@echo "==== fv summary (FRONTEND=$(FRONTEND) SOLVER=$(SOLVER), core: $(CORE_DIR)) ===="
 	@for j in $(JOBS); do \
@@ -109,7 +132,22 @@ all:
 	done
 	@for j in $(JOBS); do grep -q '^PASS' $(BUILD)/$$j/status 2>/dev/null || exit 1; done
 
+# core: the checkout exists and, unless CV_CORE_PATH is given, is at the pinned CV_CORE_HASH. An
+# existing checkout is never changed: on a mismatch the build stops and says how to fix it.
 core: $(RTL_DIR)/cve2_top.sv
+ifeq ($(CV_CORE_PATH),)
+ifneq ($(CV_CORE_HASH),head)
+	@have=$$(git -C $(CV_CORE_PKG) rev-parse -q --verify HEAD 2>/dev/null); \
+	want=$$(git -C $(CV_CORE_PKG) rev-parse -q --verify '$(CV_CORE_HASH)^{commit}' 2>/dev/null); \
+	if [ -z "$$have" ] || [ "$$have" != "$$want" ]; then \
+	  echo "error: $(CV_CORE_PKG) is at $${have:-<not a git checkout>}," >&2; \
+	  echo "       not at CV_CORE_HASH=$(CV_CORE_HASH) pinned in sim/ExternalRepos.mk." >&2; \
+	  echo "       Check out the pin there, remove the directory to re-clone it, or pass" >&2; \
+	  echo "       CV_CORE_PATH=<absolute path> to use a checkout as is." >&2; \
+	  exit 1; \
+	fi
+endif
+endif
 
 # The other core sources exist only once `core` has cloned the checkout (rtl/cve2_top.sv is the
 # clone's own target). Ordering them after `core` keeps `make -j` on a fresh checkout from
@@ -120,9 +158,17 @@ $(RTL_DIR)/cve2_top.sv:
 ifneq ($(CV_CORE_PATH),)
 	$(error CV_CORE_PATH=$(CV_CORE_PATH) does not contain rtl/cve2_top.sv)
 endif
+	@if [ -e $(CV_CORE_PKG) ]; then \
+	  echo "error: $(CV_CORE_PKG) exists but has no rtl/cve2_top.sv; remove it to re-clone." >&2; \
+	  exit 1; \
+	fi
+	rm -rf $(CORE_CLONE)
+	mkdir -p $(dir $(CORE_CLONE)) $(dir $(CV_CORE_PKG))
 	$(CLONE_CV_CORE_CMD)
+	mv $(CORE_CLONE) $(CV_CORE_PKG)
 
-info: core
+# info: which checkout is used, against the pin (no pin check, so it also works on a mismatch).
+info: $(RTL_DIR)/cve2_top.sv
 	@echo "core dir : $(CORE_DIR)"
 	@echo "core HEAD: $$(git -C $(CORE_DIR) log -1 --format='%h %s' 2>/dev/null || echo 'not a git checkout')"
 	@echo "pinned   : $(CV_CORE_REPO) $(CV_CORE_BRANCH) $(CV_CORE_HASH)"
@@ -174,7 +220,7 @@ $(1)_$(2): core $(BUILD)/$(1).sby $(BUILD)/read_$(1).ys $(call READ_DEPS_$(FRONT
 	echo "     wall time: $$$$(cat $(BUILD)/$(1)_$(2).time) s, exit $$$$rc"; \
 	exit $$$$rc
 endef
-$(foreach h,$(HARNESSES),$(foreach t,bmc prove cover,$(eval $(call job_rule,$(h),$(t)))))
+$(foreach h,$(HARNESSES),$(foreach t,$(TASKS_$(h)),$(eval $(call job_rule,$(h),$(t)))))
 
 FORCE:
 

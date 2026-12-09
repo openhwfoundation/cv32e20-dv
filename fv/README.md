@@ -45,8 +45,9 @@ harness point at the same `P_*` label.
 
 The core RTL comes from the same place the simulation flow gets it. `make` clones
 `CV_CORE_REPO`/`CV_CORE_BRANCH`/`CV_CORE_HASH` from `sim/ExternalRepos.mk` into
-`core-v-cores/cv32e20` if that directory is missing. `CV_CORE_PATH=<dir>` uses an existing
-`cve2` checkout instead, read in place and never modified.
+`core-v-cores/cv32e20` if that directory is missing, and stops if an existing checkout there is
+not at `CV_CORE_HASH` (it never changes a checkout itself). `CV_CORE_PATH=<absolute dir>` uses
+an existing `cve2` checkout as is instead, read in place and never modified.
 
 ## Running
 
@@ -55,7 +56,7 @@ make -C fv                          # all jobs: read_slang, smtbmc yices; prints
 make -C fv FRONTEND=sv2v            # same jobs through sv2v + read_verilog -formal
 make -C fv SOLVER=z3                # another smtbmc solver (much slower here, see below)
 make -C fv YOWASP=1                 # YoWASP yosys/smtbmc (defaults to SOLVER=z3)
-make -C fv CV_CORE_PATH=../cve2     # an existing cve2 checkout
+make -C fv CV_CORE_PATH=$PWD/../cve2   # an existing cve2 checkout (absolute path)
 make -C fv fv_cve2_top_bmc          # a single job: <harness>_<task>
 make -C fv JOBS="fv_decoder_prove fv_cs_registers_prove"
 make -C fv info                     # which core checkout is used vs. the pin
