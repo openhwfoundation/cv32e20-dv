@@ -1,0 +1,54 @@
+# Copyright (c) 2026 S. B. Mahafuj Bondhon
+# SPDX-License-Identifier: Apache-2.0 WITH SHL-2.1
+#
+# Formal checks of the cve2 decoder and CSRs (fv/README.md). Non-blocking for now.
+
+name: fv
+
+on:
+  pull_request:
+    paths:
+      - 'fv/**'
+      - '.github/workflows/fv.yml'
+      - 'sim/ExternalRepos.mk'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  formal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    continue-on-error: true
+    env:
+      # Pinned OSS CAD Suite release (yosys + yosys-slang, sby, yices, z3) and the SHA-256 of
+      # its linux-x64 tarball, as published with the GitHub release asset.
+      OSS_CAD_SUITE_DATE: '2026-12-07'
+      OSS_CAD_SUITE_SHA256: 'b47ef87aa6f678bb6e193ef53b337d94eb62da2da2caa6ffb87e6f5418e41172'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install OSS CAD Suite ${{ env.OSS_CAD_SUITE_DATE }}
+        run: |
+          d="$OSS_CAD_SUITE_DATE"
+          tgz="$RUNNER_TEMP/oss-cad-suite.tgz"
+          curl -sSfL -o "$tgz" \
+            "https://github.com/YosysHQ/oss-cad-suite-build/releases/download/$d/oss-cad-suite-linux-x64-${d//-/}.tgz"
+          echo "$OSS_CAD_SUITE_SHA256  $tgz" | sha256sum -c -
+          tar -xzf "$tgz" -C "$RUNNER_TEMP"
+          rm -f "$tgz"
+          echo "$RUNNER_TEMP/oss-cad-suite/bin" >> "$GITHUB_PATH"
+
+      - name: Formal (read_slang, smtbmc yices)
+        run: make -C fv FRONTEND=slang
+
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fv-logs
+          path: |
+            fv/build/*.log
+            fv/build/*/engine_*/trace*.vcd
+          if-no-files-found: ignore
